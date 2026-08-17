@@ -1,0 +1,4 @@
+D:/安装包/Azure-Kinect-Samples-master/FemtoBoltRgbJointDemo/build/CMakeFiles/FemtoBodyTracker.dir
+D:/安装包/Azure-Kinect-Samples-master/FemtoBoltRgbJointDemo/build/CMakeFiles/FemtoBoltRgbJointDemo.dir
+D:/安装包/Azure-Kinect-Samples-master/FemtoBoltRgbJointDemo/build/CMakeFiles/ALL_BUILD.dir
+D:/安装包/Azure-Kinect-Samples-master/FemtoBoltRgbJointDemo/build/CMakeFiles/ZERO_CHECK.dir
