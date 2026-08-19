@@ -35,13 +35,15 @@ public:
     SessionRecorder& operator=(const SessionRecorder&) = delete;
 
     void Start(const std::filesystem::path& outputDirectory,
-        const RecordingProfile& profile = {});
+        const RecordingProfile& profile = {},
+        const std::wstring& customName = L"session");
     void RecordFrame(const RgbBodyFrame& frame);
     void Stop() noexcept;
     RecordingStats GetStats() const;
     RecorderState GetState() const;
 
     static std::string SerializeBodiesJson(const std::vector<BodyResult>& bodies);
+    static std::wstring SanitizeSessionName(const std::wstring& customName);
 
 private:
     class Impl;

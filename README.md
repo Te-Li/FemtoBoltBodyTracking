@@ -41,14 +41,17 @@ controls opens.
 
 ## Recording
 
-The native Windows control bar provides an output-folder picker, start/stop
-buttons, and editable global hotkeys. The defaults are `Ctrl+Alt+F9` to start
-and `Ctrl+Alt+F10` to stop. Settings are stored in
+The native Windows UI places recording controls in a vertical sidebar and the
+16:9 camera preview on the right. It provides an output-folder picker, a custom
+session-name field, start/stop buttons, and editable global hotkeys. The
+defaults are `Ctrl+Alt+F9` to start and `Ctrl+Alt+F10` to stop. Settings are stored in
 `%LOCALAPPDATA%/FemtoBoltRgbJointDemo/settings.ini` and are restored at the
 next launch.
 
-Each recording creates a matching pair such as
-`session_20260819_153000.csv` and `session_20260819_153000.mp4`. The video is
+Each recording creates a matching pair named
+`<custom-name>_YYYYMMDD_HHMMSS.csv` and `.mp4`, for example
+`walk_test_20260819_153000.mp4`. Characters forbidden in Windows file names
+are replaced with underscores; a blank name falls back to `session`. The video is
 H.264, 1280x720, 15 FPS, 2 Mbps, with body IDs, joints, and bones burned into
 the image. It has no audio and uses Windows Media Foundation, so FFmpeg and
 OpenCV are not required.

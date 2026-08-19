@@ -1,6 +1,6 @@
 # CMake/Visual Studio generated files
 /build/
-/build-recording/
+/build-*/
 /out/
 /.vs/
 /CMakeSettings.json

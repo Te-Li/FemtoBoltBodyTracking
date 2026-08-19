@@ -43,6 +43,14 @@ size_t Count(const std::string& text, const std::string& needle) {
 }
 
 void TestSerialization() {
+    Require(SessionRecorder::SanitizeSessionName(L"  动作:A/01. ") == L"动作_A_01",
+        "Session name sanitization is wrong");
+    Require(SessionRecorder::SanitizeSessionName(L"CON") == L"_CON",
+        "Reserved Windows file name was not protected");
+    Require(SessionRecorder::SanitizeSessionName(L"COM1.txt") == L"_COM1.txt",
+        "Reserved Windows file name with an extension was not protected");
+    Require(SessionRecorder::SanitizeSessionName(L"   ") == L"session",
+        "Blank session name fallback is wrong");
     Require(SessionRecorder::SerializeBodiesJson({}) == "[]", "Empty body JSON is invalid");
     BodyResult body{};
     body.id = 42;
@@ -140,13 +148,15 @@ void TestSyntheticMp4() {
     Require(Count(contents, "\r\n") == 21, "CSV row count is wrong");
 
     SessionRecorder second;
-    second.Start(directory, profile);
+    second.Start(directory, profile, L"动作:A/01");
     second.RecordFrame(lastFrame);
     second.Stop();
     const auto secondStats = second.GetStats();
     Require(secondStats.lastError.empty(), secondStats.lastError.c_str());
     Require(secondStats.csvPath != stats.csvPath && secondStats.videoPath != stats.videoPath,
         "A repeated recording overwrote an existing session");
+    Require(secondStats.videoPath.filename().wstring().rfind(L"动作_A_01_", 0) == 0,
+        "Custom session name was not applied to the output file");
     Require(std::filesystem::exists(stats.csvPath) && std::filesystem::exists(stats.videoPath),
         "The first session was overwritten");
 }

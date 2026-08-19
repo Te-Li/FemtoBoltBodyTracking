@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
+#include <cwctype>
 
 using Microsoft::WRL::ComPtr;
 
@@ -44,15 +45,15 @@ std::wstring SessionStem() {
     SYSTEMTIME value{};
     GetLocalTime(&value);
     wchar_t buffer[64]{};
-    swprintf_s(buffer, L"session_%04u%02u%02u_%02u%02u%02u",
+    swprintf_s(buffer, L"%04u%02u%02u_%02u%02u%02u",
         value.wYear, value.wMonth, value.wDay,
         value.wHour, value.wMinute, value.wSecond);
     return buffer;
 }
 
 std::pair<std::filesystem::path, std::filesystem::path> MakeUniquePaths(
-    const std::filesystem::path& directory) {
-    const std::wstring stem = SessionStem();
+    const std::filesystem::path& directory, const std::wstring& customName) {
+    const std::wstring stem = SessionRecorder::SanitizeSessionName(customName) + L"_" + SessionStem();
     for (unsigned suffix = 0; suffix < 10000; ++suffix) {
         std::wstring candidate = stem;
         if (suffix != 0) {
@@ -166,7 +167,8 @@ public:
 
     ~Impl() { Stop(); }
 
-    void Start(const std::filesystem::path& outputDirectory, const RecordingProfile& requested) {
+    void Start(const std::filesystem::path& outputDirectory, const RecordingProfile& requested,
+        const std::wstring& customName) {
         RecorderState expected = RecorderState::Idle;
         if (!state.compare_exchange_strong(expected, RecorderState::Starting))
             throw std::logic_error("Recorder is not idle");
@@ -184,7 +186,7 @@ public:
             std::filesystem::create_directories(outputDirectory);
             if (!std::filesystem::is_directory(outputDirectory))
                 throw std::runtime_error("Output path is not a directory");
-            std::tie(csvPath, videoPath) = MakeUniquePaths(outputDirectory);
+            std::tie(csvPath, videoPath) = MakeUniquePaths(outputDirectory, customName);
             csv.open(csvPath, std::ios::binary | std::ios::out);
             if (!csv) throw std::runtime_error("Cannot create CSV output file");
             csv << "device_timestamp_us,unix_timestamp_ms,bodies_json\r\n";
@@ -439,8 +441,8 @@ SessionRecorder::SessionRecorder() : impl_(std::make_unique<Impl>()) {}
 SessionRecorder::~SessionRecorder() = default;
 
 void SessionRecorder::Start(const std::filesystem::path& outputDirectory,
-    const RecordingProfile& profile) {
-    impl_->Start(outputDirectory, profile);
+    const RecordingProfile& profile, const std::wstring& customName) {
+    impl_->Start(outputDirectory, profile, customName);
 }
 
 void SessionRecorder::RecordFrame(const RgbBodyFrame& frame) { impl_->RecordFrame(frame); }
@@ -471,4 +473,29 @@ std::string SessionRecorder::SerializeBodiesJson(const std::vector<BodyResult>& 
     }
     json << ']';
     return json.str();
+}
+
+std::wstring SessionRecorder::SanitizeSessionName(const std::wstring& customName) {
+    size_t begin = 0, end = customName.size();
+    while (begin < end && std::iswspace(customName[begin])) ++begin;
+    while (end > begin && (std::iswspace(customName[end - 1]) || customName[end - 1] == L'.')) --end;
+    std::wstring result;
+    result.reserve(std::min<size_t>(end - begin, 64));
+    constexpr wchar_t invalid[] = L"<>:\"/\\|?*";
+    for (size_t index = begin; index < end && result.size() < 64; ++index) {
+        const wchar_t value = customName[index];
+        result.push_back(value < 32 || std::wcschr(invalid, value) ? L'_' : value);
+    }
+    while (!result.empty() && (result.back() == L' ' || result.back() == L'.')) result.pop_back();
+    if (!result.empty() && result.back() >= 0xD800 && result.back() <= 0xDBFF) result.pop_back();
+    if (result.empty()) result = L"session";
+
+    std::wstring upper = result;
+    std::transform(upper.begin(), upper.end(), upper.begin(), std::towupper);
+    const std::wstring base = upper.substr(0, upper.find(L'.'));
+    const bool reserved = base == L"CON" || base == L"PRN" || base == L"AUX" || base == L"NUL" ||
+        (base.size() == 4 && (base.rfind(L"COM", 0) == 0 || base.rfind(L"LPT", 0) == 0) &&
+         base[3] >= L'1' && base[3] <= L'9');
+    if (reserved) result.insert(result.begin(), L'_');
+    return result;
 }

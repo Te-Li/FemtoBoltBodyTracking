@@ -2,6 +2,7 @@
 #include "RgbPreview.h"
 #include "SessionRecorder.h"
 
+#include <ole2.h>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -9,6 +10,20 @@
 #include <utility>
 
 namespace {
+class UiOleApartment {
+public:
+    UiOleApartment() {
+        const HRESULT result = OleInitialize(nullptr);
+        if (FAILED(result)) throw std::runtime_error("Cannot initialize the STA UI apartment");
+        initialized_ = true;
+    }
+    ~UiOleApartment() { if (initialized_) OleUninitialize(); }
+    UiOleApartment(const UiOleApartment&) = delete;
+    UiOleApartment& operator=(const UiOleApartment&) = delete;
+private:
+    bool initialized_ = false;
+};
+
 std::wstring Widen(const std::string& text) {
     if (text.empty()) return {};
     const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
@@ -35,6 +50,10 @@ std::wstring RecordingStatus(const RecordingStats& stats) {
 
 int main() {
     try {
+        // Shell dialogs require an STA/OLE UI thread. Initialize it before the
+        // tracker asks COM for an MTA; WIC is apartment-neutral and continues
+        // to work when the tracker's MTA request returns RPC_E_CHANGED_MODE.
+        UiOleApartment uiApartment;
         FemtoBodyTracker tracker;
         tracker.Start();
         RgbPreview preview;
@@ -48,7 +67,7 @@ int main() {
                     recorder.GetState() == RecorderState::Idle) {
                     preview.SetStatus(L"正在创建 CSV 和 MP4…");
                     try {
-                        recorder.Start(preview.GetOutputDirectory());
+                        recorder.Start(preview.GetOutputDirectory(), {}, preview.GetCustomName());
                         preview.SetRecording(true);
                         preview.SetStatus(RecordingStatus(recorder.GetStats()));
                     } catch (const std::exception& error) {
