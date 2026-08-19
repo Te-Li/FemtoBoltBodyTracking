@@ -3,6 +3,7 @@ project(FemtoBoltRgbJointDemo LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_compile_options("$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/bin)
 
 set(K4A_SDK_ROOT "C:/Program Files/Azure Kinect SDK v1.4.1" CACHE PATH "K4A SDK root")
@@ -30,10 +31,26 @@ endif()
 target_compile_definitions(FemtoBodyTracker PRIVATE
     FEMTO_K4ABT_MODEL_PATH="${K4ABT_MODEL_FILE}")
 
+add_library(FemtoRecorder STATIC SessionRecorder.cpp)
+target_include_directories(FemtoRecorder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(FemtoRecorder PUBLIC FemtoBodyTracker
+    mfplat mfreadwrite mfuuid user32 gdi32 ole32)
+target_compile_definitions(FemtoRecorder PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
 add_executable(FemtoBoltRgbJointDemo main.cpp RgbPreview.cpp)
-target_link_libraries(FemtoBoltRgbJointDemo PRIVATE FemtoBodyTracker user32 gdi32)
+target_link_libraries(FemtoBoltRgbJointDemo PRIVATE FemtoRecorder
+    user32 gdi32 ole32 shell32 comctl32)
 target_link_libraries(FemtoBodyTracker PRIVATE windowscodecs ole32)
 target_compile_definitions(FemtoBoltRgbJointDemo PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(FemtoRecorderTests RecorderTests.cpp)
+    target_link_libraries(FemtoRecorderTests PRIVATE FemtoRecorder)
+    target_compile_definitions(FemtoRecorderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    add_test(NAME RecorderSerialization COMMAND FemtoRecorderTests)
+    add_test(NAME RecorderSyntheticMp4 COMMAND FemtoRecorderTests --mp4)
+endif()
 
 set(K4ABT_TOOLS "${K4ABT_SDK_ROOT}/tools")
 file(GLOB K4ABT_DLLS CONFIGURE_DEPENDS "${K4ABT_TOOLS}/*.dll")

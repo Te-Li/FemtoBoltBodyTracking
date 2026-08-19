@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <wincodec.h>
+#include <chrono>
 #include <stdexcept>
 #include <utility>
 
@@ -115,6 +116,13 @@ bool FemtoBodyTracker::Update(RgbBodyFrame& output, int32_t timeoutMs) {
     const auto getResult = k4a_device_get_capture(device_, &capture, timeoutMs);
     if (getResult == K4A_WAIT_RESULT_TIMEOUT) return false;
     if (getResult != K4A_WAIT_RESULT_SUCCEEDED) throw std::runtime_error("Capture failed");
+    const auto unixTimestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    uint64_t deviceTimestampUs = 0;
+    if (k4a_image_t capturedColor = k4a_capture_get_color_image(capture)) {
+        deviceTimestampUs = k4a_image_get_device_timestamp_usec(capturedColor);
+        k4a_image_release(capturedColor);
+    }
     const auto enqueueResult = k4abt_tracker_enqueue_capture(tracker_, capture, K4A_WAIT_INFINITE);
     k4a_capture_release(capture);
     if (enqueueResult != K4A_WAIT_RESULT_SUCCEEDED) throw std::runtime_error("Tracker enqueue failed");
@@ -124,6 +132,8 @@ bool FemtoBodyTracker::Update(RgbBodyFrame& output, int32_t timeoutMs) {
         throw std::runtime_error("Tracker result failed");
 
     output = {};
+    output.deviceTimestampUs = deviceTimestampUs;
+    output.unixTimestampMs = unixTimestampMs;
     k4a_capture_t trackedCapture = k4abt_frame_get_capture(trackedFrame);
     k4a_image_t color = k4a_capture_get_color_image(trackedCapture);
     if (!color) {

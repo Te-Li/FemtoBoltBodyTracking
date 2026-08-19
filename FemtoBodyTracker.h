@@ -20,6 +20,8 @@ struct BodyResult {
 };
 
 struct RgbBodyFrame {
+    uint64_t deviceTimestampUs = 0;
+    int64_t unixTimestampMs = 0;
     int width = 0;
     int height = 0;
     int strideBytes = 0;
