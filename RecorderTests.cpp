@@ -1,4 +1,6 @@
 #include "SessionRecorder.h"
+#include "BodyReIdentifier.h"
+#include "RgbPreview.h"
 
 #include <windows.h>
 #include <mfapi.h>
@@ -7,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <filesystem>
 #include <fstream>
@@ -59,11 +62,26 @@ void TestSerialization() {
         body.joints[index].positionMm.xyz.y = index + 0.25f;
         body.joints[index].positionMm.xyz.z = index + 0.5f;
         body.joints[index].confidence = K4ABT_JOINT_CONFIDENCE_MEDIUM;
+        body.joints[index].orientation.wxyz.w = 1.0f;
     }
+    PopulateJointLocalTransforms(body);
     const auto json = SessionRecorder::SerializeBodiesJson({body});
     Require(json.find("{\"id\":42,\"joints\":[") == 1, "Body ID is missing");
     Require(Count(json, "\"confidence\":") == K4ABT_JOINT_COUNT,
         "JSON does not contain all joints");
+    Require(Count(json, "\"parent_id\":") == K4ABT_JOINT_COUNT,
+        "JSON does not contain a parent ID for every joint");
+    Require(Count(json, "\"orientation_w\":") == K4ABT_JOINT_COUNT,
+        "JSON does not contain every global orientation");
+    Require(Count(json, "\"local_orientation_w\":") == K4ABT_JOINT_COUNT,
+        "JSON does not contain every local orientation");
+    Require(json.find("{\"id\":0,\"parent_id\":-1,\"x_mm\":0.125,\"y_mm\":0.250,"
+        "\"z_mm\":0.500,\"local_x_mm\":0.000,\"local_y_mm\":0.000,\"local_z_mm\":0.000,"
+        "\"orientation_w\":1.000,\"orientation_x\":0.000,\"orientation_y\":0.000,"
+        "\"orientation_z\":0.000,\"local_orientation_w\":0.000") != std::string::npos,
+        "PELVIS parent or zero local transform is wrong");
+    Require(json.find("{\"id\":1,\"parent_id\":0") != std::string::npos,
+        "SPINE_NAVEL parent is wrong");
     Require(json.find("\"x_mm\":0.125") != std::string::npos, "Coordinate precision is wrong");
     body.joints[0].positionMm.xyz.x = std::numeric_limits<float>::quiet_NaN();
     const auto nonFinite = SessionRecorder::SerializeBodiesJson({body});
@@ -72,6 +90,71 @@ void TestSerialization() {
     const auto multiple = SessionRecorder::SerializeBodiesJson({body, body});
     Require(Count(multiple, "\"confidence\":") == K4ABT_JOINT_COUNT * 2,
         "Multiple bodies were not fully serialized");
+}
+
+void TestLocalTransforms() {
+    BodyResult body{};
+    body.joints[K4ABT_JOINT_PELVIS].orientation.wxyz.w = 0.70710678f;
+    body.joints[K4ABT_JOINT_PELVIS].orientation.wxyz.z = 0.70710678f;
+    body.joints[K4ABT_JOINT_SPINE_NAVEL].positionMm.xyz.y = 100.0f;
+    body.joints[K4ABT_JOINT_SPINE_NAVEL].orientation =
+        body.joints[K4ABT_JOINT_PELVIS].orientation;
+    PopulateJointLocalTransforms(body);
+    const auto& pelvis = body.joints[K4ABT_JOINT_PELVIS];
+    Require(pelvis.parentId == -1 && pelvis.localPositionMm.xyz.x == 0.0f &&
+        pelvis.localOrientation.wxyz.w == 0.0f, "PELVIS local transform must be zero");
+    const auto& spine = body.joints[K4ABT_JOINT_SPINE_NAVEL];
+    Require(spine.parentId == K4ABT_JOINT_PELVIS, "Local transform parent ID is wrong");
+    Require(std::abs(spine.localPositionMm.xyz.x - 100.0f) < 0.01f &&
+        std::abs(spine.localPositionMm.xyz.y) < 0.01f,
+        "Position was not rotated into the parent coordinate frame");
+    Require(std::abs(spine.localOrientation.wxyz.w - 1.0f) < 0.001f &&
+        std::abs(spine.localOrientation.wxyz.x) < 0.001f &&
+        std::abs(spine.localOrientation.wxyz.y) < 0.001f &&
+        std::abs(spine.localOrientation.wxyz.z) < 0.001f,
+        "Equal global orientations should produce an identity local orientation");
+}
+
+void TestHotkeyValidation() {
+    const HotkeyBinding none{};
+    const HotkeyBinding start{MOD_CONTROL | MOD_ALT, VK_F9};
+    const HotkeyBinding stop{MOD_CONTROL | MOD_ALT, VK_F10};
+    Require(AreHotkeysCompatible(none, none), "Both hotkeys should be allowed to be disabled");
+    Require(AreHotkeysCompatible(start, none), "Only the start hotkey should be allowed");
+    Require(AreHotkeysCompatible(none, stop), "Only the stop hotkey should be allowed");
+    Require(AreHotkeysCompatible(start, stop), "Different hotkeys should be accepted");
+    Require(!AreHotkeysCompatible(start, start), "Duplicate enabled hotkeys should be rejected");
+}
+
+BodyResult MakeBody(uint32_t sdkId, float xMm) {
+    BodyResult body{};
+    body.id = sdkId;
+    body.joints[K4ABT_JOINT_PELVIS].positionMm.xyz.x = xMm;
+    body.joints[K4ABT_JOINT_PELVIS].positionMm.xyz.z = 2000.0f;
+    body.joints[K4ABT_JOINT_PELVIS].confidence = K4ABT_JOINT_CONFIDENCE_HIGH;
+    return body;
+}
+
+void TestReIdentification() {
+    BodyReIdentifier reIdentifier({1'000'000, 500.0f});
+    std::vector<BodyResult> bodies{MakeBody(100, 0.0f), MakeBody(200, 1500.0f)};
+    reIdentifier.Apply(1'000'000, bodies);
+    const uint32_t firstId = bodies[0].id;
+    const uint32_t secondId = bodies[1].id;
+    Require(firstId != secondId, "Different bodies received the same stable ID");
+
+    bodies.clear();
+    reIdentifier.Apply(1'033'333, bodies);
+    bodies = {MakeBody(999, 40.0f), MakeBody(200, 1490.0f)};
+    reIdentifier.Apply(1'066'666, bodies);
+    Require(bodies[0].id == firstId, "A body did not recover its ID after one missed frame");
+    Require(bodies[1].id == secondId, "An uninterrupted SDK ID was not preserved");
+
+    bodies.clear();
+    reIdentifier.Apply(2'200'000, bodies);
+    bodies = {MakeBody(1000, 45.0f)};
+    reIdentifier.Apply(2'233'333, bodies);
+    Require(bodies[0].id != firstId, "An expired body incorrectly recovered an old ID");
 }
 
 void InspectMp4(const std::filesystem::path& path, const RecordingProfile& profile) {
@@ -165,6 +248,9 @@ void TestSyntheticMp4() {
 int main(int argc, char** argv) {
     try {
         TestSerialization();
+        TestLocalTransforms();
+        TestHotkeyValidation();
+        TestReIdentification();
         if (argc > 1 && std::string(argv[1]) == "--mp4") TestSyntheticMp4();
         std::cout << "Recorder tests passed\n";
         return 0;

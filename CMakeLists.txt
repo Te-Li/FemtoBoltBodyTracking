@@ -19,7 +19,7 @@ find_path(K4ABT_INCLUDE_DIR k4abt.h HINTS "${K4ABT_SDK_ROOT}" PATH_SUFFIXES sdk/
 find_library(K4ABT_LIBRARY k4abt HINTS "${K4ABT_SDK_ROOT}"
     PATH_SUFFIXES sdk/windows-desktop/amd64/release/lib lib REQUIRED)
 
-add_library(FemtoBodyTracker STATIC FemtoBodyTracker.cpp)
+add_library(FemtoBodyTracker STATIC FemtoBodyTracker.cpp BodyReIdentifier.cpp)
 target_include_directories(FemtoBodyTracker PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR} ${K4A_INCLUDE_DIR} ${K4ABT_INCLUDE_DIR})
 target_link_libraries(FemtoBodyTracker PUBLIC ${K4A_LIBRARY} ${K4ABT_LIBRARY})

@@ -1,8 +1,11 @@
 #include "FemtoBodyTracker.h"
+#include "BodyReIdentifier.h"
+#include "JointDefinitions.h"
 
 #include <windows.h>
 #include <wincodec.h>
 #include <chrono>
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
@@ -13,6 +16,60 @@ void Check(k4a_result_t result, const char* message) {
 
 void CheckHr(HRESULT result, const char* message) {
     if (FAILED(result)) throw std::runtime_error(message);
+}
+
+k4a_quaternion_t Multiply(const k4a_quaternion_t& a, const k4a_quaternion_t& b) {
+    k4a_quaternion_t result{};
+    result.wxyz.w = a.wxyz.w * b.wxyz.w - a.wxyz.x * b.wxyz.x -
+        a.wxyz.y * b.wxyz.y - a.wxyz.z * b.wxyz.z;
+    result.wxyz.x = a.wxyz.w * b.wxyz.x + a.wxyz.x * b.wxyz.w +
+        a.wxyz.y * b.wxyz.z - a.wxyz.z * b.wxyz.y;
+    result.wxyz.y = a.wxyz.w * b.wxyz.y - a.wxyz.x * b.wxyz.z +
+        a.wxyz.y * b.wxyz.w + a.wxyz.z * b.wxyz.x;
+    result.wxyz.z = a.wxyz.w * b.wxyz.z + a.wxyz.x * b.wxyz.y -
+        a.wxyz.y * b.wxyz.x + a.wxyz.z * b.wxyz.w;
+    return result;
+}
+
+bool Inverse(const k4a_quaternion_t& value, k4a_quaternion_t& result) {
+    const float normSquared = value.wxyz.w * value.wxyz.w + value.wxyz.x * value.wxyz.x +
+        value.wxyz.y * value.wxyz.y + value.wxyz.z * value.wxyz.z;
+    if (!std::isfinite(normSquared) || normSquared < 1.0e-12f) {
+        result = {};
+        return false;
+    }
+    result.wxyz.w = value.wxyz.w / normSquared;
+    result.wxyz.x = -value.wxyz.x / normSquared;
+    result.wxyz.y = -value.wxyz.y / normSquared;
+    result.wxyz.z = -value.wxyz.z / normSquared;
+    return true;
+}
+
+k4a_quaternion_t Normalize(const k4a_quaternion_t& value) {
+    const float norm = std::sqrt(value.wxyz.w * value.wxyz.w + value.wxyz.x * value.wxyz.x +
+        value.wxyz.y * value.wxyz.y + value.wxyz.z * value.wxyz.z);
+    if (!std::isfinite(norm) || norm < 1.0e-6f) return {};
+    k4a_quaternion_t result{};
+    result.wxyz.w = value.wxyz.w / norm;
+    result.wxyz.x = value.wxyz.x / norm;
+    result.wxyz.y = value.wxyz.y / norm;
+    result.wxyz.z = value.wxyz.z / norm;
+    return result;
+}
+
+k4a_float3_t RotateByQuaternion(const k4a_quaternion_t& rotation, const k4a_float3_t& value) {
+    k4a_quaternion_t vector{};
+    vector.wxyz.x = value.xyz.x;
+    vector.wxyz.y = value.xyz.y;
+    vector.wxyz.z = value.xyz.z;
+    k4a_quaternion_t inverse{};
+    if (!Inverse(rotation, inverse)) return {};
+    const auto rotated = Multiply(Multiply(rotation, vector), inverse);
+    k4a_float3_t result{};
+    result.xyz.x = rotated.wxyz.x;
+    result.xyz.y = rotated.wxyz.y;
+    result.xyz.z = rotated.wxyz.z;
+    return result;
 }
 
 void DecodeMjpg(IWICImagingFactory* factory, k4a_image_t image, RgbBodyFrame& output) {
@@ -50,11 +107,33 @@ void DecodeMjpg(IWICImagingFactory* factory, k4a_image_t image, RgbBodyFrame& ou
 }
 }
 
+void PopulateJointLocalTransforms(BodyResult& body) {
+    for (int jointIndex = 0; jointIndex < K4ABT_JOINT_COUNT; ++jointIndex) {
+        auto& joint = body.joints[jointIndex];
+        joint.parentId = ParentJointIds[jointIndex];
+        joint.localPositionMm = {};
+        joint.localOrientation = {};
+        if (joint.parentId < 0) continue;
+
+        const auto& parent = body.joints[joint.parentId];
+        k4a_float3_t delta{};
+        delta.xyz.x = joint.positionMm.xyz.x - parent.positionMm.xyz.x;
+        delta.xyz.y = joint.positionMm.xyz.y - parent.positionMm.xyz.y;
+        delta.xyz.z = joint.positionMm.xyz.z - parent.positionMm.xyz.z;
+        k4a_quaternion_t parentInverse{};
+        if (!Inverse(parent.orientation, parentInverse)) continue;
+        // Express the global displacement in the parent's local coordinate frame.
+        joint.localPositionMm = RotateByQuaternion(parentInverse, delta);
+        joint.localOrientation = Normalize(Multiply(parentInverse, joint.orientation));
+    }
+}
+
 FemtoBodyTracker::~FemtoBodyTracker() { Stop(); }
 
 void FemtoBodyTracker::Start(uint32_t deviceIndex) {
     if (device_ || tracker_) throw std::logic_error("Tracker already started");
     try {
+        reIdentifier_ = new BodyReIdentifier();
         Check(k4a_device_open(deviceIndex, &device_), "Cannot open Femto Bolt");
         k4a_device_configuration_t config = K4A_DEVICE_CONFIG_INIT_DISABLE_ALL;
         config.camera_fps = K4A_FRAMES_PER_SECOND_30;
@@ -106,6 +185,8 @@ void FemtoBodyTracker::Stop() {
         CoUninitialize();
         comInitialized_ = false;
     }
+    delete reIdentifier_;
+    reIdentifier_ = nullptr;
     std::lock_guard<std::mutex> lock(mutex_);
     latestBodies_.clear();
 }
@@ -154,6 +235,7 @@ bool FemtoBodyTracker::Update(RgbBodyFrame& output, int32_t timeoutMs) {
         Check(k4abt_frame_get_body_skeleton(trackedFrame, bodyIndex, &skeleton), "Skeleton read failed");
         for (int j = 0; j < K4ABT_JOINT_COUNT; ++j) {
             body.joints[j].positionMm = skeleton.joints[j].position;
+            body.joints[j].orientation = skeleton.joints[j].orientation;
             body.joints[j].confidence = skeleton.joints[j].confidence_level;
             int valid = 0;
             if (skeleton.joints[j].confidence_level != K4ABT_JOINT_CONFIDENCE_NONE &&
@@ -162,9 +244,12 @@ bool FemtoBodyTracker::Update(RgbBodyFrame& output, int32_t timeoutMs) {
                     &body.joints[j].rgbPixel, &valid) == K4A_RESULT_SUCCEEDED)
                 body.joints[j].rgbPixelValid = valid != 0;
         }
-        latest.emplace(body.id, body);
+        PopulateJointLocalTransforms(body);
         output.bodies.push_back(body);
     }
+    reIdentifier_->Apply(output.deviceTimestampUs, output.bodies);
+    latest.clear();
+    for (const auto& body : output.bodies) latest.emplace(body.id, body);
     k4a_capture_release(trackedCapture);
     k4abt_frame_release(trackedFrame);
     {

@@ -15,6 +15,16 @@ inline constexpr std::array<const char*, K4ABT_JOINT_COUNT> JointNames = {
     "EYE_LEFT", "EAR_LEFT", "EYE_RIGHT", "EAR_RIGHT"
 };
 
+// Parent IDs follow the official 32-joint hierarchy. PELVIS is the root.
+inline constexpr std::array<int, K4ABT_JOINT_COUNT> ParentJointIds = {
+    -1, 0, 1, 2,
+    2, 4, 5, 6, 7, 8, 7,
+    2, 11, 12, 13, 14, 15, 14,
+    0, 18, 19, 20,
+    0, 22, 23, 24,
+    3, 26, 27, 28, 27, 30
+};
+
 inline constexpr std::array<std::pair<k4abt_joint_id_t, k4abt_joint_id_t>, 31> Bones = {{
     {K4ABT_JOINT_PELVIS, K4ABT_JOINT_SPINE_NAVEL},
     {K4ABT_JOINT_SPINE_NAVEL, K4ABT_JOINT_SPINE_CHEST},

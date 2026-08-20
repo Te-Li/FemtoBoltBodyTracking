@@ -14,6 +14,10 @@ struct HotkeyBinding {
     }
 };
 
+inline bool AreHotkeysCompatible(const HotkeyBinding& start, const HotkeyBinding& stop) {
+    return !start.virtualKey || !stop.virtualKey || !(start == stop);
+}
+
 enum class PreviewCommand { None, StartRecording, StopRecording };
 
 class RgbPreview {

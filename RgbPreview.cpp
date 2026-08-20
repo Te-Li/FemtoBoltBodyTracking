@@ -289,20 +289,22 @@ bool RgbPreview::RegisterConfiguredHotkeys(const HotkeyBinding& start,
     UnregisterHotKey(window_, HotkeyStartId);
     UnregisterHotKey(window_, HotkeyStopId);
     hotkeysRegistered_ = false;
-    if (!RegisterHotKey(window_, HotkeyStartId, start.modifiers | MOD_NOREPEAT, start.virtualKey)) return false;
-    if (!RegisterHotKey(window_, HotkeyStopId, stop.modifiers | MOD_NOREPEAT, stop.virtualKey)) {
-        UnregisterHotKey(window_, HotkeyStartId);
+    if (start.virtualKey &&
+        !RegisterHotKey(window_, HotkeyStartId, start.modifiers | MOD_NOREPEAT, start.virtualKey)) return false;
+    if (stop.virtualKey &&
+        !RegisterHotKey(window_, HotkeyStopId, stop.modifiers | MOD_NOREPEAT, stop.virtualKey)) {
+        if (start.virtualKey) UnregisterHotKey(window_, HotkeyStartId);
         return false;
     }
-    hotkeysRegistered_ = true;
+    hotkeysRegistered_ = start.virtualKey != 0 || stop.virtualKey != 0;
     return true;
 }
 
 void RgbPreview::ApplyHotkeyControls() {
     const auto start = FromHotkeyControl(static_cast<WORD>(SendMessageW(startHotkey_, HKM_GETHOTKEY, 0, 0)));
     const auto stop = FromHotkeyControl(static_cast<WORD>(SendMessageW(stopHotkey_, HKM_GETHOTKEY, 0, 0)));
-    if (!start.virtualKey || !stop.virtualKey || start == stop) {
-        ShowError(L"开始与结束快捷键必须有效且不能相同。");
+    if (!AreHotkeysCompatible(start, stop)) {
+        ShowError(L"开始与结束快捷键不能相同；如不需要快捷键，可将任一项清空。");
         return;
     }
     const auto previousStart = startBinding_;
@@ -351,7 +353,7 @@ void RgbPreview::LoadSettings() {
     stopBinding_.modifiers = GetPrivateProfileIntW(L"Recording", L"StopModifiers",
         MOD_CONTROL | MOD_ALT, settingsPath_.c_str());
     stopBinding_.virtualKey = GetPrivateProfileIntW(L"Recording", L"StopKey", VK_F10, settingsPath_.c_str());
-    if (!startBinding_.virtualKey || !stopBinding_.virtualKey || startBinding_ == stopBinding_) {
+    if (!AreHotkeysCompatible(startBinding_, stopBinding_)) {
         startBinding_ = {MOD_CONTROL | MOD_ALT, VK_F9};
         stopBinding_ = {MOD_CONTROL | MOD_ALT, VK_F10};
     }

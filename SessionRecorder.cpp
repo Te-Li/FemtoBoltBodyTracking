@@ -461,12 +461,35 @@ std::string SessionRecorder::SerializeBodiesJson(const std::vector<BodyResult>& 
         for (int jointIndex = 0; jointIndex < K4ABT_JOINT_COUNT; ++jointIndex) {
             if (jointIndex) json << ',';
             const auto& joint = body.joints[jointIndex];
-            json << "{\"id\":" << jointIndex << ",\"x_mm\":";
+            json << "{\"id\":" << jointIndex << ",\"parent_id\":" << joint.parentId
+                 << ",\"x_mm\":";
             WriteJsonCoordinate(json, joint.positionMm.xyz.x);
             json << ",\"y_mm\":";
             WriteJsonCoordinate(json, joint.positionMm.xyz.y);
             json << ",\"z_mm\":";
             WriteJsonCoordinate(json, joint.positionMm.xyz.z);
+            json << ",\"local_x_mm\":";
+            WriteJsonCoordinate(json, joint.localPositionMm.xyz.x);
+            json << ",\"local_y_mm\":";
+            WriteJsonCoordinate(json, joint.localPositionMm.xyz.y);
+            json << ",\"local_z_mm\":";
+            WriteJsonCoordinate(json, joint.localPositionMm.xyz.z);
+            json << ",\"orientation_w\":";
+            WriteJsonCoordinate(json, joint.orientation.wxyz.w);
+            json << ",\"orientation_x\":";
+            WriteJsonCoordinate(json, joint.orientation.wxyz.x);
+            json << ",\"orientation_y\":";
+            WriteJsonCoordinate(json, joint.orientation.wxyz.y);
+            json << ",\"orientation_z\":";
+            WriteJsonCoordinate(json, joint.orientation.wxyz.z);
+            json << ",\"local_orientation_w\":";
+            WriteJsonCoordinate(json, joint.localOrientation.wxyz.w);
+            json << ",\"local_orientation_x\":";
+            WriteJsonCoordinate(json, joint.localOrientation.wxyz.x);
+            json << ",\"local_orientation_y\":";
+            WriteJsonCoordinate(json, joint.localOrientation.wxyz.y);
+            json << ",\"local_orientation_z\":";
+            WriteJsonCoordinate(json, joint.localOrientation.wxyz.z);
             json << ",\"confidence\":" << static_cast<int>(joint.confidence) << '}';
         }
         json << "]}";

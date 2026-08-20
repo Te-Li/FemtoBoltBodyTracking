@@ -7,8 +7,14 @@
 #include <k4a/k4a.h>
 #include <k4abt.h>
 
+class BodyReIdentifier;
+
 struct JointResult {
     k4a_float3_t positionMm{};
+    k4a_float3_t localPositionMm{};
+    k4a_quaternion_t orientation{};
+    k4a_quaternion_t localOrientation{};
+    int32_t parentId = -1;
     k4abt_joint_confidence_level_t confidence = K4ABT_JOINT_CONFIDENCE_NONE;
     k4a_float2_t rgbPixel{};
     bool rgbPixelValid = false;
@@ -18,6 +24,10 @@ struct BodyResult {
     uint32_t id = 0;
     JointResult joints[K4ABT_JOINT_COUNT]{};
 };
+
+// Computes parent-relative positions and orientations from SDK global poses.
+// The PELVIS local values remain all-zero and its parentId is -1.
+void PopulateJointLocalTransforms(BodyResult& body);
 
 struct RgbBodyFrame {
     uint64_t deviceTimestampUs = 0;
@@ -53,4 +63,5 @@ private:
     bool comInitialized_ = false;
     mutable std::mutex mutex_;
     std::unordered_map<uint32_t, BodyResult> latestBodies_;
+    BodyReIdentifier* reIdentifier_ = nullptr;
 };
