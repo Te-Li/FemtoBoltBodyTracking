@@ -124,6 +124,11 @@ void TestHotkeyValidation() {
     Require(AreHotkeysCompatible(none, stop), "Only the stop hotkey should be allowed");
     Require(AreHotkeysCompatible(start, stop), "Different hotkeys should be accepted");
     Require(!AreHotkeysCompatible(start, start), "Duplicate enabled hotkeys should be rejected");
+    Require(IsHotkeyMatch(start, VK_F9, MOD_CONTROL | MOD_ALT), "Exact hotkey should match");
+    Require(!IsHotkeyMatch(start, VK_F9, MOD_CONTROL), "Missing modifier should not match");
+    Require(!IsHotkeyMatch(start, VK_F9, MOD_CONTROL | MOD_ALT | MOD_SHIFT),
+        "Extra modifier should not match");
+    Require(IsHotkeyMatch({0, '1'}, '1', 0), "A non-exclusive single-key shortcut should match");
 }
 
 BodyResult MakeBody(uint32_t sdkId, float xMm) {

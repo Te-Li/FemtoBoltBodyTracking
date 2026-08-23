@@ -18,6 +18,11 @@ inline bool AreHotkeysCompatible(const HotkeyBinding& start, const HotkeyBinding
     return !start.virtualKey || !stop.virtualKey || !(start == stop);
 }
 
+inline bool IsHotkeyMatch(const HotkeyBinding& binding, UINT virtualKey, UINT modifiers) {
+    return binding.virtualKey != 0 && binding.virtualKey == virtualKey &&
+        binding.modifiers == modifiers;
+}
+
 enum class PreviewCommand { None, StartRecording, StopRecording };
 
 class RgbPreview {
@@ -35,6 +40,9 @@ public:
 
 private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+    UINT CurrentKeyboardModifiers() const;
+    void HandleRawKeyboardInput(HRAWINPUT inputHandle);
+    void UnregisterRawKeyboardInput();
     void Paint(HDC dc, const RECT& client);
     RECT GetPreviewRect(const RECT& client) const;
     void EnsureBackBuffer(HDC referenceDc, int width, int height);
@@ -87,5 +95,5 @@ private:
     PreviewCommand pendingCommand_ = PreviewCommand::None;
     bool recording_ = false;
     bool closePending_ = false;
-    bool hotkeysRegistered_ = false;
+    bool rawKeyboardRegistered_ = false;
 };

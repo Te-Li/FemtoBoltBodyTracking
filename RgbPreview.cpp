@@ -15,6 +15,7 @@ namespace {
 constexpr wchar_t ClassName[] = L"FemtoBoltRgbJointPreview";
 constexpr int HotkeyStartId = 1;
 constexpr int HotkeyStopId = 2;
+constexpr UINT HotkeyTriggeredMessage = WM_APP + 1;
 constexpr int PathEditId = 100;
 constexpr int BrowseButtonId = 101;
 constexpr int StartButtonId = 102;
@@ -32,6 +33,9 @@ constexpr COLORREF SecondaryTextColor = RGB(91, 101, 116);
 constexpr std::array<COLORREF, 8> Colors = {
     RGB(0,255,255), RGB(255,165,0), RGB(0,255,0), RGB(255,0,255),
     RGB(255,80,80), RGB(80,160,255), RGB(255,255,0), RGB(160,80,255)};
+// Keep keyboard state outside RgbPreview so the class layout stays compatible
+// with the previous release during an incremental build.
+std::array<bool, 256> RawKeysDown{};
 
 std::filesystem::path KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR value = nullptr;
@@ -52,6 +56,7 @@ std::wstring ReadIniString(const std::filesystem::path& file,
 
 RgbPreview::~RgbPreview() {
     if (window_) DestroyWindow(window_);
+    UnregisterRawKeyboardInput();
     DestroyBackBuffer();
     if (uiFont_) DeleteObject(uiFont_);
     if (titleFont_) DeleteObject(titleFont_);
@@ -91,10 +96,10 @@ void RgbPreview::Create() {
     ShowWindow(window_, SW_SHOW);
     UpdateWindow(window_);
     if (!RegisterConfiguredHotkeys(startBinding_, stopBinding_)) {
-        SetStatus(L"空闲；全局快捷键注册失败，请修改快捷键后点击“应用快捷键”");
-        MessageBoxW(window_, L"默认或已保存的全局快捷键已被其他程序占用。\n"
-            L"按钮仍可正常使用，请修改快捷键后点击“应用快捷键”。",
-            L"快捷键冲突", MB_OK | MB_ICONWARNING);
+        SetStatus(L"空闲；后台快捷键监听器启动失败");
+        MessageBoxW(window_, L"后台键盘输入监听器未能启动。\n"
+            L"按钮仍可正常使用，也可以将快捷键清空后保存。",
+            L"快捷键监听失败", MB_OK | MB_ICONWARNING);
     } else SetStatus(L"空闲");
 }
 
@@ -286,18 +291,58 @@ void RgbPreview::BrowseForOutputDirectory() {
 
 bool RgbPreview::RegisterConfiguredHotkeys(const HotkeyBinding& start,
     const HotkeyBinding& stop) {
-    UnregisterHotKey(window_, HotkeyStartId);
-    UnregisterHotKey(window_, HotkeyStopId);
-    hotkeysRegistered_ = false;
-    if (start.virtualKey &&
-        !RegisterHotKey(window_, HotkeyStartId, start.modifiers | MOD_NOREPEAT, start.virtualKey)) return false;
-    if (stop.virtualKey &&
-        !RegisterHotKey(window_, HotkeyStopId, stop.modifiers | MOD_NOREPEAT, stop.virtualKey)) {
-        if (start.virtualKey) UnregisterHotKey(window_, HotkeyStartId);
-        return false;
+    RawKeysDown.fill(false);
+    if (!start.virtualKey && !stop.virtualKey) {
+        UnregisterRawKeyboardInput();
+        return true;
     }
-    hotkeysRegistered_ = start.virtualKey != 0 || stop.virtualKey != 0;
-    return true;
+    if (rawKeyboardRegistered_) return true;
+    RAWINPUTDEVICE keyboard{};
+    keyboard.usUsagePage = 0x01;
+    keyboard.usUsage = 0x06;
+    keyboard.dwFlags = RIDEV_INPUTSINK;
+    keyboard.hwndTarget = window_;
+    rawKeyboardRegistered_ = RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard)) == TRUE;
+    return rawKeyboardRegistered_;
+}
+
+void RgbPreview::UnregisterRawKeyboardInput() {
+    if (!rawKeyboardRegistered_) return;
+    RAWINPUTDEVICE keyboard{};
+    keyboard.usUsagePage = 0x01;
+    keyboard.usUsage = 0x06;
+    keyboard.dwFlags = RIDEV_REMOVE;
+    keyboard.hwndTarget = nullptr;
+    RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard));
+    rawKeyboardRegistered_ = false;
+    RawKeysDown.fill(false);
+}
+
+UINT RgbPreview::CurrentKeyboardModifiers() const {
+    UINT modifiers = 0;
+    if (RawKeysDown[VK_SHIFT] || RawKeysDown[VK_LSHIFT] || RawKeysDown[VK_RSHIFT]) modifiers |= MOD_SHIFT;
+    if (RawKeysDown[VK_CONTROL] || RawKeysDown[VK_LCONTROL] || RawKeysDown[VK_RCONTROL]) modifiers |= MOD_CONTROL;
+    if (RawKeysDown[VK_MENU] || RawKeysDown[VK_LMENU] || RawKeysDown[VK_RMENU]) modifiers |= MOD_ALT;
+    if (RawKeysDown[VK_LWIN] || RawKeysDown[VK_RWIN]) modifiers |= MOD_WIN;
+    return modifiers;
+}
+
+void RgbPreview::HandleRawKeyboardInput(HRAWINPUT inputHandle) {
+    RAWINPUT input{};
+    UINT size = sizeof(input);
+    if (GetRawInputData(inputHandle, RID_INPUT, &input, &size, sizeof(RAWINPUTHEADER)) == UINT(-1) ||
+        input.header.dwType != RIM_TYPEKEYBOARD) return;
+    const UINT virtualKey = input.data.keyboard.VKey;
+    if (virtualKey >= RawKeysDown.size() || virtualKey == 0xFF) return;
+    const bool pressed = (input.data.keyboard.Flags & RI_KEY_BREAK) == 0;
+    const bool firstPress = pressed && !RawKeysDown[virtualKey];
+    RawKeysDown[virtualKey] = pressed;
+    if (!firstPress) return;
+    const UINT modifiers = CurrentKeyboardModifiers();
+    if (IsHotkeyMatch(startBinding_, virtualKey, modifiers) && window_)
+        PostMessageW(window_, HotkeyTriggeredMessage, HotkeyStartId, 0);
+    else if (IsHotkeyMatch(stopBinding_, virtualKey, modifiers) && window_)
+        PostMessageW(window_, HotkeyTriggeredMessage, HotkeyStopId, 0);
 }
 
 void RgbPreview::ApplyHotkeyControls() {
@@ -313,7 +358,7 @@ void RgbPreview::ApplyHotkeyControls() {
         RegisterConfiguredHotkeys(previousStart, previousStop);
         SendMessageW(startHotkey_, HKM_SETHOTKEY, ToHotkeyControl(previousStart), 0);
         SendMessageW(stopHotkey_, HKM_SETHOTKEY, ToHotkeyControl(previousStop), 0);
-        ShowError(L"快捷键已被其他程序占用，已恢复上一个有效设置。");
+        ShowError(L"后台键盘输入监听器启动失败，已恢复上一个有效设置。");
         return;
     }
     startBinding_ = start;
@@ -422,10 +467,13 @@ LRESULT CALLBACK RgbPreview::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case ApplyHotkeysId: self->ApplyHotkeyControls(); return 0;
         }
         break;
-    case WM_HOTKEY:
+    case HotkeyTriggeredMessage:
         if (wp == HotkeyStartId && !self->recording_) self->QueueCommand(PreviewCommand::StartRecording);
         else if (wp == HotkeyStopId && self->recording_) self->QueueCommand(PreviewCommand::StopRecording);
         return 0;
+    case WM_INPUT:
+        self->HandleRawKeyboardInput(reinterpret_cast<HRAWINPUT>(lp));
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) { SendMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
         break;
@@ -455,9 +503,7 @@ LRESULT CALLBACK RgbPreview::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_DESTROY:
-        UnregisterHotKey(hwnd, HotkeyStartId);
-        UnregisterHotKey(hwnd, HotkeyStopId);
-        self->hotkeysRegistered_ = false;
+        self->UnregisterRawKeyboardInput();
         self->window_ = nullptr;
         PostQuitMessage(0);
         return 0;

@@ -55,6 +55,10 @@ defaults are `Ctrl+Alt+F9` to start and `Ctrl+Alt+F10` to stop. Settings are sto
 next launch.
 Either hotkey, or both hotkeys, may be cleared and saved as disabled. Only two
 identical enabled hotkeys are rejected.
+Global shortcuts use background Windows Raw Input. A key such as `1` still
+reaches the active input field in other applications while this program receives
+an asynchronous copy and triggers recording. Holding a shortcut does not
+repeatedly trigger it.
 
 Each recording creates a matching pair named
 `<custom-name>_YYYYMMDD_HHMMSS.csv` and `.mp4`, for example
