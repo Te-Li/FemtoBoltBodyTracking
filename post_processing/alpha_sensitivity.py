@@ -57,8 +57,8 @@ def boundary_statistics(faces: np.ndarray) -> Dict[str, float]:
     }
 
 
-def prepare_points(args: argparse.Namespace) -> tuple[np.ndarray, int, int]:
-    data = load_recording(args.input, args.body_id)
+def prepare_points(args: argparse.Namespace) -> tuple[np.ndarray, dict, int]:
+    data = load_recording(args.input, args.body_id, args.analysis_duration_s)
     positions = preprocess_positions(
         data["positions"], data["confidence"], args.fps, args.min_confidence,
         args.cutoff_hz, args.filter_order, args.max_interpolation_gap_s,
@@ -73,7 +73,7 @@ def prepare_points(args: argparse.Namespace) -> tuple[np.ndarray, int, int]:
         positions, _ = pelvis_centered_coordinates(positions, orientations[:, PELVIS])
     sampled_points = sample_bone_segments(positions, args.bone_sample_spacing_mm)
     points = voxel_downsample(sampled_points, args.voxel_mm, args.max_alpha_points)
-    return points, int(data["body_id"]), int(len(sampled_points))
+    return points, data, int(len(sampled_points))
 
 
 def plot_comparison(shapes: Iterable[dict], output_path: Path,
@@ -136,6 +136,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=Path("output/alpha_sensitivity"))
     parser.add_argument("--radii-mm", type=float, nargs="+", default=[80, 100, 120, 150])
     parser.add_argument("--body-id", type=int, default=None)
+    parser.add_argument("--analysis-duration-s", type=float, default=180.0)
     parser.add_argument("--fps", type=float, default=15.0)
     parser.add_argument("--min-confidence", type=int, choices=range(4), default=2)
     parser.add_argument("--cutoff-hz", type=float, default=3.0)
@@ -145,14 +146,16 @@ def main() -> int:
     parser.add_argument("--volume-frame", choices=("world", "body"), default="world")
     parser.add_argument("--bone-sample-spacing-mm", type=float, default=30.0)
     parser.add_argument("--voxel-mm", type=float, default=30.0)
-    parser.add_argument("--max-alpha-points", type=int, default=25000)
+    parser.add_argument("--max-alpha-points", type=int, default=120000)
     args = parser.parse_args()
-    if (any(radius <= 0 for radius in args.radii_mm) or args.voxel_mm <= 0
-            or args.bone_sample_spacing_mm <= 0):
-        parser.error("radii, voxel size, and bone sample spacing must be positive")
+    if (any(radius <= 0 for radius in args.radii_mm) or args.analysis_duration_s <= 0
+            or args.voxel_mm <= 0 or args.bone_sample_spacing_mm <= 0
+            or args.max_alpha_points < 5):
+        parser.error("radii, analysis duration, voxel size, and bone sample spacing must be "
+                     "positive; max-alpha-points must be at least 5")
 
     args.output.mkdir(parents=True, exist_ok=True)
-    points, body_id, sampled_point_count = prepare_points(args)
+    points, data, sampled_point_count = prepare_points(args)
     shapes = alpha_shapes_3d(points, args.radii_mm)
     rows = []
     for radius, shape in zip(args.radii_mm, shapes):
@@ -182,7 +185,16 @@ def main() -> int:
         writer.writerows(rows)
     summary = {
         "input_file": str(args.input.resolve()),
-        "body_id": body_id,
+        "body_id": int(data["body_id"]),
+        "body_selection_mode": data["selection_mode"],
+        "source_body_ids": [int(value) for value in data["source_body_ids"]],
+        "total_csv_frames": int(data["original_frame_count"]),
+        "analysis_window_frames": int(data["analysis_frame_count"]),
+        "recording_duration_s": float(data["original_recording_duration_s"]),
+        "analysis_window_duration_s": float(data["analysis_window_duration_s"]),
+        "analysis_window_start_offset_s": float(data["analysis_window_start_offset_s"]),
+        "analysis_duration_limit_s": args.analysis_duration_s,
+        "duration_trimmed": bool(data["duration_trimmed"]),
         "volume_frame": args.volume_frame,
         "bone_sample_spacing_mm": args.bone_sample_spacing_mm,
         "points_before_voxel_downsample": sampled_point_count,

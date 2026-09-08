@@ -3,7 +3,7 @@
 
 The input CSV keeps one JSON body array per tracking frame. This module selects
 one body, rejects unreliable/outlier samples, performs zero-phase Butterworth
-filtering, computes the requested six indicators, and writes plots plus compact
+filtering, computes the requested eight indicators, and writes plots plus compact
 CSV/JSON summaries.
 """
 
@@ -64,11 +64,63 @@ PARENT_JOINT_IDS = [
 ]
 
 
-def load_recording(path: Path, body_id: Optional[int] = None) -> Dict[str, np.ndarray]:
+def _body_identifier(body: dict) -> int:
+    return int(body["id"])
+
+
+def _body_pelvis_position(body: dict) -> Optional[np.ndarray]:
+    pelvis = next((joint for joint in body.get("joints", [])
+                   if int(joint.get("id", -1)) == PELVIS), None)
+    if pelvis is None:
+        return None
+    position = np.asarray([
+        _number_or_nan(pelvis.get("x_mm")),
+        _number_or_nan(pelvis.get("y_mm")),
+        _number_or_nan(pelvis.get("z_mm")),
+    ])
+    return position if np.all(np.isfinite(position)) else None
+
+
+def _body_confidence_rank(body: dict) -> Tuple[int, float]:
+    confidence = np.asarray([
+        int(joint.get("confidence", -1)) for joint in body.get("joints", [])
+    ], dtype=float)
+    confidence = confidence[confidence >= 0]
+    if not len(confidence):
+        return 0, -1.0
+    return int(np.sum(confidence >= 2)), float(np.mean(confidence))
+
+
+def _select_single_person_body(candidates: Sequence[dict],
+                               previous_pelvis: Optional[np.ndarray],
+                               body_counts: Dict[int, int]) -> dict:
+    """Select one logical subject when the SDK emits multiple bodies in a frame."""
+    if len(candidates) == 1:
+        return candidates[0]
+    if previous_pelvis is not None:
+        ranked = []
+        for candidate in candidates:
+            pelvis = _body_pelvis_position(candidate)
+            confident_joint_count, mean_confidence = _body_confidence_rank(candidate)
+            distance = (float(np.linalg.norm(pelvis - previous_pelvis))
+                        if pelvis is not None else float("inf"))
+            ranked.append((distance, -confident_joint_count, -mean_confidence,
+                           -body_counts.get(_body_identifier(candidate), 0), candidate))
+        finite = [item for item in ranked if math.isfinite(item[0])]
+        if finite:
+            return min(finite, key=lambda item: item[:-1])[-1]
+    return max(candidates, key=lambda candidate: (
+        *_body_confidence_rank(candidate),
+        body_counts.get(_body_identifier(candidate), 0),
+        -_body_identifier(candidate),
+    ))
+
+
+def load_recording(path: Path, body_id: Optional[int] = None,
+                   analysis_duration_s: float = 180.0) -> Dict[str, object]:
     timestamps_us: List[int] = []
     unix_ms: List[int] = []
     frame_bodies: List[List[dict]] = []
-    body_counts: Dict[int, int] = {}
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         required = {"device_timestamp_us", "unix_timestamp_ms", "bodies_json"}
@@ -82,33 +134,93 @@ def load_recording(path: Path, body_id: Optional[int] = None) -> Dict[str, np.nd
             except (ValueError, TypeError, json.JSONDecodeError) as error:
                 raise ValueError(f"Invalid CSV row {row_number}: {error}") from error
             frame_bodies.append(bodies)
-            for body in bodies:
-                identifier = int(body["id"])
-                body_counts[identifier] = body_counts.get(identifier, 0) + 1
     if not timestamps_us:
         raise ValueError("CSV contains no frames")
-    if body_id is None:
-        if not body_counts:
-            raise ValueError("CSV contains no tracked bodies")
-        body_id = max(body_counts, key=lambda value: body_counts[value])
-    if body_id not in body_counts:
+    if analysis_duration_s <= 0:
+        raise ValueError("Analysis duration must be positive")
+
+    all_timestamps = np.asarray(timestamps_us, dtype=np.int64)
+    if np.any(np.diff(all_timestamps) < 0):
+        raise ValueError("Device timestamps must be monotonically non-decreasing")
+    original_frame_count = len(timestamps_us)
+    original_recording_duration_s = float(
+        (all_timestamps[-1] - all_timestamps[0]) / 1_000_000.0)
+    all_body_counts: Dict[int, int] = {}
+    for bodies in frame_bodies:
+        for body in bodies:
+            identifier = _body_identifier(body)
+            all_body_counts[identifier] = all_body_counts.get(identifier, 0) + 1
+
+    analysis_start_index = 0
+    if original_recording_duration_s > analysis_duration_s:
+        cutoff_us = all_timestamps[-1] - int(round(analysis_duration_s * 1_000_000.0))
+        analysis_start_index = int(np.searchsorted(all_timestamps, cutoff_us, side="left"))
+        timestamps_us = timestamps_us[analysis_start_index:]
+        unix_ms = unix_ms[analysis_start_index:]
+        frame_bodies = frame_bodies[analysis_start_index:]
+
+    body_counts: Dict[int, int] = {}
+    for bodies in frame_bodies:
+        for body in bodies:
+            identifier = _body_identifier(body)
+            body_counts[identifier] = body_counts.get(identifier, 0) + 1
+    if not body_counts:
+        raise ValueError("Analysis window contains no tracked bodies")
+    if body_id is not None and body_id not in body_counts:
         raise ValueError(f"Body ID {body_id} is not present; available IDs: {sorted(body_counts)}")
+
+    selection_mode = "fixed_body_id" if body_id is not None else "merged_single_person"
+    selected_bodies: List[Optional[dict]] = []
+    selected_ids_per_frame = np.full(len(frame_bodies), -1, dtype=np.int64)
+    selected_counts: Dict[int, int] = {}
+    body_id_switches: List[dict] = []
+    previous_pelvis: Optional[np.ndarray] = None
+    previous_source_id: Optional[int] = None
+    for frame_index, bodies in enumerate(frame_bodies):
+        if body_id is not None:
+            selected = next((candidate for candidate in bodies
+                             if _body_identifier(candidate) == body_id), None)
+        else:
+            selected = (_select_single_person_body(bodies, previous_pelvis, body_counts)
+                        if bodies else None)
+        selected_bodies.append(selected)
+        if selected is None:
+            continue
+        source_id = _body_identifier(selected)
+        selected_ids_per_frame[frame_index] = source_id
+        selected_counts[source_id] = selected_counts.get(source_id, 0) + 1
+        if previous_source_id is not None and source_id != previous_source_id:
+            body_id_switches.append({
+                "frame_index": analysis_start_index + frame_index,
+                "analysis_frame_index": frame_index,
+                "device_timestamp_us": timestamps_us[frame_index],
+                "from_id": previous_source_id,
+                "to_id": source_id,
+            })
+        previous_source_id = source_id
+        pelvis = _body_pelvis_position(selected)
+        if pelvis is not None:
+            previous_pelvis = pelvis
+
+    primary_source_id = max(selected_counts, key=selected_counts.get)
 
     frame_count = len(timestamps_us)
     positions = np.full((frame_count, 32, 3), np.nan, dtype=float)
     orientations = np.full((frame_count, 32, 4), np.nan, dtype=float)
     confidence = np.full((frame_count, 32), -1, dtype=np.int8)
-    for frame_index, bodies in enumerate(frame_bodies):
-        body = next((candidate for candidate in bodies if int(candidate["id"]) == body_id), None)
+    for frame_index, body in enumerate(selected_bodies):
         if body is None:
             continue
         joints = body.get("joints", [])
         if len(joints) != 32:
-            raise ValueError(f"Frame {frame_index} body {body_id} has {len(joints)} joints instead of 32")
+            raise ValueError(
+                f"Frame {analysis_start_index + frame_index} body {_body_identifier(body)} has "
+                f"{len(joints)} joints instead of 32")
         for joint in joints:
             joint_id = int(joint["id"])
             if not 0 <= joint_id < 32:
-                raise ValueError(f"Invalid joint ID {joint_id} in frame {frame_index}")
+                raise ValueError(
+                    f"Invalid joint ID {joint_id} in frame {analysis_start_index + frame_index}")
             positions[frame_index, joint_id] = [
                 _number_or_nan(joint.get("x_mm")),
                 _number_or_nan(joint.get("y_mm")),
@@ -122,10 +234,29 @@ def load_recording(path: Path, body_id: Optional[int] = None) -> Dict[str, np.nd
             ]
             confidence[frame_index, joint_id] = int(joint.get("confidence", -1))
     timestamps_us_array = np.asarray(timestamps_us, dtype=np.int64)
+    analysis_window_duration_s = float(
+        (timestamps_us_array[-1] - timestamps_us_array[0]) / 1_000_000.0)
     return {
-        "body_id": np.asarray(body_id),
+        "body_id": np.asarray(primary_source_id),
+        "selection_mode": selection_mode,
+        "requested_body_id": body_id,
+        "source_body_ids": np.asarray(sorted(selected_counts), dtype=np.int64),
+        "selected_body_counts": selected_counts,
+        "selected_body_ids_per_frame": selected_ids_per_frame,
+        "body_id_switches": body_id_switches,
+        "multi_body_frame_count": sum(len(bodies) > 1 for bodies in frame_bodies),
         "available_body_ids": np.asarray(sorted(body_counts), dtype=np.int64),
+        "all_file_body_ids": np.asarray(sorted(all_body_counts), dtype=np.int64),
         "body_counts": body_counts,
+        "original_frame_count": original_frame_count,
+        "analysis_frame_count": len(timestamps_us),
+        "original_recording_duration_s": original_recording_duration_s,
+        "analysis_window_duration_s": analysis_window_duration_s,
+        "analysis_window_start_offset_s": float(
+            (timestamps_us_array[0] - all_timestamps[0]) / 1_000_000.0),
+        "analysis_duration_limit_s": float(analysis_duration_s),
+        "duration_trimmed": analysis_start_index > 0,
+        "analysis_start_frame_index": analysis_start_index,
         "timestamps_us": timestamps_us_array,
         "time_s": (timestamps_us_array - timestamps_us_array[0]) / 1_000_000.0,
         "unix_ms": np.asarray(unix_ms, dtype=np.int64),
@@ -294,6 +425,349 @@ def summed_path_length(points: np.ndarray, time_s: np.ndarray,
     valid &= (np.diff(time_s) <= maximum_step_s)[:, None]
     distances = np.linalg.norm(delta, axis=2)
     return float(np.sum(distances[valid]))
+
+
+def _mdl_log2_length(value: float) -> float:
+    """Encode a millimetre distance with the 1 mm precision used by MDL."""
+    return math.log2(max(float(value), 1.0))
+
+
+def _point_line_distance_2d(point: np.ndarray, start: np.ndarray,
+                            end: np.ndarray) -> float:
+    direction = end - start
+    length = float(np.linalg.norm(direction))
+    if length < 1e-9:
+        return float(np.linalg.norm(point - start))
+    offset = point - start
+    cross_product = direction[0] * offset[1] - direction[1] * offset[0]
+    return abs(float(cross_product)) / length
+
+
+def _mdl_partition_cost(points: np.ndarray, start_index: int,
+                        end_index: int) -> float:
+    hypothesis_start = points[start_index]
+    hypothesis_end = points[end_index]
+    hypothesis = hypothesis_end - hypothesis_start
+    hypothesis_length = float(np.linalg.norm(hypothesis))
+    cost = _mdl_log2_length(hypothesis_length)
+    if hypothesis_length < 1e-9:
+        return float("inf")
+    for index in range(start_index, end_index):
+        segment_start = points[index]
+        segment_end = points[index + 1]
+        segment = segment_end - segment_start
+        segment_length = float(np.linalg.norm(segment))
+        perpendicular = (
+            _point_line_distance_2d(segment_start, hypothesis_start, hypothesis_end)
+            + _point_line_distance_2d(segment_end, hypothesis_start, hypothesis_end)
+        ) / 2.0
+        if segment_length < 1e-9:
+            angle_distance = 0.0
+        else:
+            cosine = float(np.clip(
+                np.dot(hypothesis, segment) / (hypothesis_length * segment_length), -1.0, 1.0))
+            sine = math.sqrt(max(0.0, 1.0 - cosine * cosine))
+            angle_distance = segment_length if cosine < 0.0 else segment_length * sine
+        cost += _mdl_log2_length(perpendicular) + _mdl_log2_length(angle_distance)
+    return cost
+
+
+def _mdl_no_partition_cost(points: np.ndarray, start_index: int,
+                           end_index: int) -> float:
+    return sum(_mdl_log2_length(np.linalg.norm(points[index + 1] - points[index]))
+               for index in range(start_index, end_index))
+
+
+def extract_mdl_characteristic_indices(points: np.ndarray,
+                                       mdl_advantage: float = 0.0) -> np.ndarray:
+    """Extract characteristic points using the approximate TRACLUS MDL rule."""
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("MDL trajectory points must have shape (n, 2)")
+    if len(points) <= 2:
+        return np.arange(len(points), dtype=np.int64)
+    characteristic = [0]
+    start = 0
+    length = 1
+    while start + length < len(points):
+        current = start + length
+        if current - start < 2:
+            length += 1
+            continue
+        partitioned = _mdl_partition_cost(points, start, current)
+        unpartitioned = _mdl_no_partition_cost(points, start, current)
+        if partitioned > unpartitioned + mdl_advantage:
+            partition = current - 1
+            if partition > characteristic[-1]:
+                characteristic.append(partition)
+            start = partition
+            length = 1
+        else:
+            length += 1
+    if characteristic[-1] != len(points) - 1:
+        characteristic.append(len(points) - 1)
+    return np.asarray(characteristic, dtype=np.int64)
+
+
+def _continuous_valid_runs(points: np.ndarray, time_s: np.ndarray,
+                           maximum_step_s: float) -> List[np.ndarray]:
+    valid_indices = np.flatnonzero(np.all(np.isfinite(points), axis=1))
+    if not len(valid_indices):
+        return []
+    runs: List[List[int]] = [[int(valid_indices[0])]]
+    for index in valid_indices[1:]:
+        previous = runs[-1][-1]
+        if index == previous + 1 and 0.0 < time_s[index] - time_s[previous] <= maximum_step_s:
+            runs[-1].append(int(index))
+        else:
+            runs.append([int(index)])
+    return [np.asarray(run, dtype=np.int64) for run in runs]
+
+
+def calculate_trajectory_complexity(pelvis: np.ndarray, time_s: np.ndarray,
+                                    maximum_step_s: float,
+                                    mdl_advantage: float = 0.0) -> Dict[str, object]:
+    """Calculate MDL-segment complexity of the pelvis X-Z projection."""
+    projection = np.asarray(pelvis, dtype=float)[:, [0, 2]]
+    total = 0.0
+    pair_rows: List[dict] = []
+    run_details: List[dict] = []
+    total_characteristic_points = 0
+    total_segments = 0
+    for run_id, frame_indices in enumerate(
+            _continuous_valid_runs(projection, time_s, maximum_step_s), 1):
+        run_points = projection[frame_indices]
+        characteristic_local = extract_mdl_characteristic_indices(run_points, mdl_advantage)
+        characteristic_frames = frame_indices[characteristic_local]
+        characteristic_points = projection[characteristic_frames]
+        vectors = np.diff(characteristic_points, axis=0)
+        lengths = np.linalg.norm(vectors, axis=1)
+        nonzero = lengths > 1e-9
+        vectors = vectors[nonzero]
+        lengths = lengths[nonzero]
+        segment_frame_pairs = np.column_stack(
+            (characteristic_frames[:-1], characteristic_frames[1:]))[nonzero]
+        run_complexity = 0.0
+        for pair_index in range(max(0, len(vectors) - 1)):
+            first_length = float(lengths[pair_index])
+            second_length = float(lengths[pair_index + 1])
+            cosine = float(np.clip(
+                np.dot(vectors[pair_index], vectors[pair_index + 1])
+                / (first_length * second_length), -1.0, 1.0))
+            angle_difference_rad = math.acos(cosine)
+            length_ratio = max(first_length, second_length) / min(
+                first_length, second_length)
+            pair_complexity = angle_difference_rad * length_ratio
+            run_complexity += pair_complexity
+            pair_rows.append({
+                "run_id": run_id,
+                "pair_index": pair_index + 1,
+                "first_start_frame": int(segment_frame_pairs[pair_index, 0]),
+                "shared_turn_frame": int(segment_frame_pairs[pair_index, 1]),
+                "second_end_frame": int(segment_frame_pairs[pair_index + 1, 1]),
+                "angle_difference_rad": angle_difference_rad,
+                "length_ratio": length_ratio,
+                "pair_complexity": pair_complexity,
+            })
+        total += run_complexity
+        total_characteristic_points += int(len(characteristic_frames))
+        total_segments += int(len(vectors))
+        run_details.append({
+            "run_id": run_id,
+            "start_frame": int(frame_indices[0]),
+            "end_frame": int(frame_indices[-1]),
+            "input_point_count": int(len(frame_indices)),
+            "characteristic_frames": [int(value) for value in characteristic_frames],
+            "segment_count": int(len(vectors)),
+            "complexity": run_complexity,
+        })
+    return {
+        "value": total,
+        "formula": "sum(acos(cosine_between_adjacent_vectors) * max_length/min_length)",
+        "aggregation": "single_selected_body_trajectory",
+        "projection_plane": "sensor_x_z",
+        "mdl_advantage": mdl_advantage,
+        "valid_run_count": len(run_details),
+        "characteristic_point_count": total_characteristic_points,
+        "segment_count": total_segments,
+        "runs": run_details,
+        "pairs": pair_rows,
+    }
+
+
+def average_knn_distance(points: np.ndarray, k: int) -> float:
+    """Mean distance from every pose sample to its k nearest pose samples."""
+    points = np.asarray(points, dtype=float)
+    points = points[np.all(np.isfinite(points), axis=1)]
+    if len(points) < 2:
+        return 0.0
+    effective_k = min(max(1, int(k)), len(points) - 1)
+    distances = cKDTree(points).query(points, k=effective_k + 1)[0][:, 1:]
+    return float(np.mean(distances))
+
+
+def _linear_detrend(values: np.ndarray) -> np.ndarray:
+    values = np.asarray(values, dtype=float)
+    if len(values) < 2:
+        return values - np.mean(values, axis=0, keepdims=True)
+    sample_index = np.arange(len(values), dtype=float)
+    design = np.column_stack((sample_index, np.ones(len(values))))
+    coefficients = np.linalg.lstsq(design, values, rcond=None)[0]
+    return values - design @ coefficients
+
+
+def spectral_entropy_01(values: np.ndarray) -> float:
+    """Normalized spectral entropy of a multiaxis trajectory."""
+    values = np.asarray(values, dtype=float)
+    if len(values) < 8:
+        return 0.0
+    detrended = _linear_detrend(values)
+    power = np.sum(np.abs(np.fft.rfft(detrended, axis=0)) ** 2, axis=1)
+    if len(power):
+        power[0] = 0.0
+    total_power = float(np.sum(power))
+    if total_power <= 1e-12:
+        return 0.0
+    probability = power[power > 0.0] / total_power
+    if len(probability) <= 1:
+        return 0.0
+    entropy = -float(np.sum(probability * np.log(probability))) / math.log(len(probability))
+    return float(np.clip(entropy, 0.0, 1.0))
+
+
+def maximum_periodic_autocorrelation(values: np.ndarray, fps: float,
+                                     minimum_period_s: float,
+                                     maximum_period_s: float) -> float:
+    """Maximum normalized trajectory autocorrelation over candidate periods."""
+    values = np.asarray(values, dtype=float)
+    if len(values) < 4:
+        return 0.0
+    detrended = _linear_detrend(values)
+    minimum_lag = max(1, int(round(minimum_period_s * fps)))
+    maximum_lag = min(int(round(maximum_period_s * fps)), len(values) // 2)
+    if maximum_lag < minimum_lag:
+        return 0.0
+    correlations = []
+    for lag in range(minimum_lag, maximum_lag + 1):
+        first = detrended[:-lag]
+        second = detrended[lag:]
+        denominator = math.sqrt(float(np.sum(first * first) * np.sum(second * second)))
+        if denominator > 1e-12:
+            correlations.append(float(np.sum(first * second)) / denominator)
+    return float(np.clip(max(correlations, default=0.0), 0.0, 1.0))
+
+
+def joint_nonperiodicity(points: np.ndarray, time_s: np.ndarray, fps: float,
+                         maximum_step_s: float, minimum_period_s: float,
+                         maximum_period_s: float) -> Tuple[float, float, float]:
+    weighted_entropy = 0.0
+    weighted_autocorrelation = 0.0
+    sample_count = 0
+    for frame_indices in _continuous_valid_runs(points, time_s, maximum_step_s):
+        values = points[frame_indices]
+        if len(values) < max(8, int(round(minimum_period_s * fps)) + 2):
+            continue
+        weight = len(values)
+        weighted_entropy += spectral_entropy_01(values) * weight
+        weighted_autocorrelation += maximum_periodic_autocorrelation(
+            values, fps, minimum_period_s, maximum_period_s) * weight
+        sample_count += weight
+    if not sample_count:
+        return 0.0, 0.0, 0.0
+    entropy = weighted_entropy / sample_count
+    autocorrelation = weighted_autocorrelation / sample_count
+    nonperiodicity = 0.6 * entropy + 0.4 * (1.0 - autocorrelation)
+    return float(np.clip(nonperiodicity, 0.0, 1.0)), entropy, autocorrelation
+
+
+def acceleration_event_count(points: np.ndarray, time_s: np.ndarray,
+                             maximum_step_s: float) -> Tuple[int, Optional[float]]:
+    """Count contiguous acceleration bursts above median + 3*MAD."""
+    acceleration_runs: List[np.ndarray] = []
+    for frame_indices in _continuous_valid_runs(points, time_s, maximum_step_s):
+        if len(frame_indices) < 4:
+            continue
+        run_points = points[frame_indices]
+        run_time = time_s[frame_indices]
+        dt = np.diff(run_time)
+        velocity = np.diff(run_points, axis=0) / dt[:, None]
+        velocity_dt = (dt[:-1] + dt[1:]) / 2.0
+        acceleration = np.linalg.norm(np.diff(velocity, axis=0) / velocity_dt[:, None], axis=1)
+        acceleration_runs.append(acceleration)
+    if not acceleration_runs:
+        return 0, None
+    all_acceleration = np.concatenate(acceleration_runs)
+    median = float(np.median(all_acceleration))
+    mad = float(np.median(np.abs(all_acceleration - median)))
+    threshold = median + 3.0 * mad
+    events = 0
+    for acceleration in acceleration_runs:
+        above = acceleration > threshold
+        events += sum(1 for _ in _contiguous_runs(above))
+    return int(events), threshold
+
+
+def estimate_leg_length_mm(positions: np.ndarray) -> Optional[float]:
+    estimates = []
+    for hip, knee, ankle in ((HIP_LEFT, KNEE_LEFT, ANKLE_LEFT),
+                             (HIP_RIGHT, KNEE_RIGHT, ANKLE_RIGHT)):
+        thigh = np.linalg.norm(positions[:, hip] - positions[:, knee], axis=1)
+        shank = np.linalg.norm(positions[:, knee] - positions[:, ankle], axis=1)
+        length = thigh + shank
+        estimates.extend(length[np.isfinite(length) & (length > 1.0)])
+    if not estimates:
+        return None
+    return float(np.median(estimates))
+
+
+def calculate_lower_limb_richness(
+        body_positions: np.ndarray, time_s: np.ndarray, fps: float,
+        maximum_step_s: float, knn_k: int, coverage_reference: float,
+        j_reference: float, minimum_period_s: float,
+        maximum_period_s: float) -> Dict[str, object]:
+    """Calculate C/N/J richness independently for six lower-limb joints."""
+    leg_length_mm = estimate_leg_length_mm(body_positions)
+    if leg_length_mm is None or leg_length_mm <= 1e-9:
+        return {
+            "value": None, "leg_length_mm": None, "joint_count": 0,
+            "mean_coverage": None, "mean_nonperiodicity": None,
+            "mean_abruptness": None, "joints": [],
+        }
+    joints = []
+    for joint_id in LOWER_JOINTS:
+        points = body_positions[:, joint_id]
+        valid_points = points[np.all(np.isfinite(points), axis=1)]
+        coverage_raw = average_knn_distance(valid_points / leg_length_mm, knn_k)
+        coverage = coverage_raw / (coverage_raw + coverage_reference)
+        nonperiodicity, entropy, autocorrelation = joint_nonperiodicity(
+            points, time_s, fps, maximum_step_s, minimum_period_s, maximum_period_s)
+        event_count, acceleration_threshold = acceleration_event_count(
+            points, time_s, maximum_step_s)
+        abruptness = event_count / (event_count + j_reference)
+        richness = 100.0 * (0.35 * coverage + 0.35 * nonperiodicity + 0.30 * abruptness)
+        joints.append({
+            "joint_id": joint_id,
+            "joint_name": JOINT_NAMES[joint_id],
+            "valid_sample_count": int(len(valid_points)),
+            "coverage_knn_mean_leg_lengths": coverage_raw,
+            "coverage": float(np.clip(coverage, 0.0, 1.0)),
+            "spectral_entropy": entropy,
+            "maximum_periodic_autocorrelation": autocorrelation,
+            "nonperiodicity": nonperiodicity,
+            "acceleration_threshold_mm_s2": acceleration_threshold,
+            "acceleration_event_count": event_count,
+            "abruptness_normalized": float(np.clip(abruptness, 0.0, 1.0)),
+            "richness": richness,
+        })
+    return {
+        "value": float(np.mean([joint["richness"] for joint in joints])),
+        "leg_length_mm": leg_length_mm,
+        "joint_count": len(joints),
+        "mean_coverage": float(np.mean([joint["coverage"] for joint in joints])),
+        "mean_nonperiodicity": float(np.mean([joint["nonperiodicity"] for joint in joints])),
+        "mean_abruptness": float(np.mean([joint["abruptness_normalized"] for joint in joints])),
+        "joints": joints,
+    }
 
 
 def center_speed_and_windows(pelvis: np.ndarray, time_s: np.ndarray,
@@ -525,6 +999,27 @@ def plot_center_trajectory(pelvis: np.ndarray, output_path: Path) -> None:
     plt.close(figure)
 
 
+def plot_trajectory_complexity(pelvis: np.ndarray, complexity: Dict[str, object],
+                               output_path: Path) -> None:
+    projection = np.asarray(pelvis)[:, [0, 2]]
+    figure, axis = plt.subplots(figsize=(8, 7), constrained_layout=True)
+    axis.plot(projection[:, 0], projection[:, 1], color="#9aa4b2", linewidth=0.8,
+              alpha=0.55, label="Filtered pelvis trajectory")
+    for run_index, run in enumerate(complexity["runs"]):
+        frames = np.asarray(run["characteristic_frames"], dtype=int)
+        points = projection[frames]
+        axis.plot(points[:, 0], points[:, 1], color="#d62728", linewidth=1.8,
+                  marker="o", markersize=3.5,
+                  label="MDL characteristic polyline" if run_index == 0 else None)
+    axis.set(title=f"Pelvis trajectory complexity = {complexity['value']:.4f}",
+             xlabel="Sensor X / Right (mm)", ylabel="Sensor Z / Forward (mm)")
+    axis.set_aspect("equal", adjustable="datalim")
+    axis.grid(alpha=0.25)
+    axis.legend()
+    figure.savefig(output_path, dpi=180)
+    plt.close(figure)
+
+
 def plot_speed(time_s: np.ndarray, speed: np.ndarray, windows: Sequence[dict], output_path: Path) -> None:
     figure, axis = plt.subplots(figsize=(11, 5), constrained_layout=True)
     axis.plot(time_s, speed, color="#1f77b4", linewidth=1.0, alpha=0.75, label="Instantaneous speed")
@@ -588,7 +1083,7 @@ def write_metrics(output_directory: Path, metrics: Sequence[dict], details: dict
 
 
 def analyze(args: argparse.Namespace) -> Dict[str, object]:
-    data = load_recording(args.input, args.body_id)
+    data = load_recording(args.input, args.body_id, args.analysis_duration_s)
     time_s = data["time_s"]
     positions = preprocess_positions(
         data["positions"], data["confidence"], args.fps, args.min_confidence,
@@ -607,6 +1102,13 @@ def analyze(args: argparse.Namespace) -> Dict[str, object]:
     lower_distance = summed_path_length(
         body_positions[:, LOWER_JOINTS], time_s, maximum_step_s)
     center_distance = summed_path_length(pelvis, time_s, maximum_step_s)
+    trajectory_complexity = calculate_trajectory_complexity(
+        pelvis, time_s, maximum_step_s, args.trajectory_mdl_advantage)
+    lower_limb_richness = calculate_lower_limb_richness(
+        body_positions, time_s, args.fps, maximum_step_s,
+        args.richness_knn_k, args.richness_c_reference,
+        args.richness_j_reference, args.richness_min_period_s,
+        args.richness_max_period_s)
     speed, windows = center_speed_and_windows(pelvis, time_s, args.window_s, maximum_step_s)
     valid_cv = [window["speed_cv_percent"] for window in windows if math.isfinite(window["speed_cv_percent"])]
     mean_window_cv = float(np.mean(valid_cv)) if valid_cv else float("nan")
@@ -623,6 +1125,8 @@ def analyze(args: argparse.Namespace) -> Dict[str, object]:
     plot_trajectories(body_positions, LOWER_JOINTS, "Lower-limb trajectories in pelvis coordinates",
                       args.output / "lower_limb_trajectories.png", LOWER_SKELETON_JOINTS)
     plot_center_trajectory(pelvis, args.output / "center_trajectory.png")
+    plot_trajectory_complexity(
+        pelvis, trajectory_complexity, args.output / "trajectory_complexity.png")
     plot_speed(time_s, speed, windows, args.output / "center_speed.png")
     plot_alpha_shape(shape, args.output / "swept_volume_alpha_shape.png",
                      sensor_y_down=args.volume_frame == "world")
@@ -632,8 +1136,14 @@ def analyze(args: argparse.Namespace) -> Dict[str, object]:
          "description": "CSV实际录制时段内上肢主要节点累计移动距离"},
         {"metric": "lower_limb_motion_distance", "value": lower_distance, "unit": "mm",
          "description": "CSV实际录制时段内下肢主要节点累计移动距离"},
+        {"metric": "lower_limb_movement_richness", "value": lower_limb_richness["value"],
+         "unit": "score_0_100",
+         "description": "双侧踝膝髋六关节姿态覆盖度、非周期性和突变程度综合分的平均值"},
         {"metric": "center_trajectory_length", "value": center_distance, "unit": "mm",
          "description": "CSV实际录制时段内0号关节点深度相机坐标累计轨迹长度"},
+        {"metric": "trajectory_complexity", "value": trajectory_complexity["value"],
+         "unit": "score",
+         "description": "0号关节点X-Z投影经MDL分段后，相邻向量夹角(弧度)与长度比乘积之和"},
         {"metric": "center_speed_cv_mean", "value": mean_window_cv, "unit": "%",
          "description": "各5秒窗口速率CV的算术平均"},
         {"metric": "swept_volume", "value": float(shape["volume_mm3"]) / 1e9, "unit": "m^3",
@@ -644,23 +1154,47 @@ def analyze(args: argparse.Namespace) -> Dict[str, object]:
          "description": "肩线水平前向向量相对传感器Z轴的累计绝对旋转角"},
     ]
     for metric in metrics:
-        metric["value"] = _json_number(float(metric["value"]))
+        if metric["value"] is not None:
+            metric["value"] = _json_number(float(metric["value"]))
 
     details = {
         "input_file": str(args.input.resolve()),
-        "selected_body_id": int(data["body_id"]),
+        "body_selection_mode": data["selection_mode"],
+        "selected_body_id": (int(data["requested_body_id"])
+                             if data["requested_body_id"] is not None else None),
+        "primary_source_body_id": int(data["body_id"]),
+        "source_body_ids": [int(value) for value in data["source_body_ids"]],
+        "selected_body_frame_counts": {
+            str(identifier): int(count)
+            for identifier, count in data["selected_body_counts"].items()
+        },
+        "body_id_switch_count": len(data["body_id_switches"]),
+        "body_id_switches": data["body_id_switches"],
+        "multi_body_frame_count": int(data["multi_body_frame_count"]),
         "available_body_ids": [int(value) for value in data["available_body_ids"]],
-        "total_csv_frames": int(len(time_s)),
+        "all_file_body_ids": [int(value) for value in data["all_file_body_ids"]],
+        "total_csv_frames": int(data["original_frame_count"]),
+        "analysis_window_frames": int(data["analysis_frame_count"]),
         "analyzed_frames": analyzed_frames,
-        "recording_duration_s": float(time_s[-1]),
+        "recording_duration_s": float(data["original_recording_duration_s"]),
+        "analysis_window_duration_s": float(data["analysis_window_duration_s"]),
+        "analysis_window_start_offset_s": float(data["analysis_window_start_offset_s"]),
+        "duration_trimmed": bool(data["duration_trimmed"]),
         "parameters": {
             "fps": args.fps,
+            "analysis_duration_limit_s": args.analysis_duration_s,
             "minimum_confidence": args.min_confidence,
             "butterworth_cutoff_hz": args.cutoff_hz,
             "butterworth_order": args.filter_order,
             "maximum_interpolation_gap_s": args.max_interpolation_gap_s,
             "outlier_sigma": args.outlier_sigma,
             "window_s": args.window_s,
+            "trajectory_mdl_advantage": args.trajectory_mdl_advantage,
+            "richness_knn_k": args.richness_knn_k,
+            "richness_c_reference_leg_lengths": args.richness_c_reference,
+            "richness_j_reference_events": args.richness_j_reference,
+            "richness_minimum_period_s": args.richness_min_period_s,
+            "richness_maximum_period_s": args.richness_max_period_s,
             "body_frame": "translation_only" if args.translation_only_body_frame else "pelvis_position_and_orientation",
             "body_frame_orientation_fallback_frames": orientation_fallback_frames,
             "volume_frame": args.volume_frame,
@@ -682,8 +1216,30 @@ def analyze(args: argparse.Namespace) -> Dict[str, object]:
             {key: (_json_number(value) if isinstance(value, float) else value)
              for key, value in window.items()} for window in windows
         ],
+        "trajectory_complexity": trajectory_complexity,
+        "lower_limb_movement_richness": lower_limb_richness,
     }
     write_metrics(args.output, metrics, details, windows)
+    with (args.output / "trajectory_complexity.csv").open(
+            "w", encoding="utf-8-sig", newline="") as handle:
+        fieldnames = ["run_id", "pair_index", "first_start_frame", "shared_turn_frame",
+                      "second_end_frame", "angle_difference_rad", "length_ratio",
+                      "pair_complexity"]
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(trajectory_complexity["pairs"])
+    with (args.output / "lower_limb_richness.csv").open(
+            "w", encoding="utf-8-sig", newline="") as handle:
+        fieldnames = [
+            "joint_id", "joint_name", "valid_sample_count",
+            "coverage_knn_mean_leg_lengths", "coverage", "spectral_entropy",
+            "maximum_periodic_autocorrelation", "nonperiodicity",
+            "acceleration_threshold_mm_s2", "acceleration_event_count",
+            "abruptness_normalized", "richness",
+        ]
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(lower_limb_richness["joints"])
     with (args.output / "turning_angle.csv").open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["time_s", "forward_angle_deg"])
@@ -696,7 +1252,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Analyze Femto Bolt skeleton recording CSV")
     parser.add_argument("input", type=Path, help="Recorder CSV path")
     parser.add_argument("--output", type=Path, default=Path("output"), help="Output directory")
-    parser.add_argument("--body-id", type=int, default=None, help="Body ID; default selects most frames")
+    parser.add_argument(
+        "--body-id", type=int, default=None,
+        help="Analyze one fixed SDK Body ID; default stitches all IDs as one person")
+    parser.add_argument(
+        "--analysis-duration-s", type=float, default=180.0,
+        help="Analyze only this many seconds from the end of longer recordings")
     parser.add_argument("--fps", type=float, default=15.0, help="Normalization/filter sample rate")
     parser.add_argument("--min-confidence", type=int, choices=range(4), default=2,
                         help="Minimum SDK joint confidence (default MEDIUM=2)")
@@ -706,13 +1267,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Only interpolate missing runs up to this duration")
     parser.add_argument("--outlier-sigma", type=float, default=6.0, help="Robust position outlier threshold")
     parser.add_argument("--window-s", type=float, default=5.0, help="Speed variability window")
+    parser.add_argument("--trajectory-mdl-advantage", type=float, default=0.0,
+                        help="Extra MDL evidence required before adding a characteristic point")
+    parser.add_argument("--richness-knn-k", type=int, default=5,
+                        help="Nearest neighbours used for lower-limb pose coverage")
+    parser.add_argument("--richness-c-reference", type=float, default=0.05,
+                        help="Coverage saturation reference in leg-length units")
+    parser.add_argument("--richness-j-reference", type=float, default=10.0,
+                        help="Acceleration-event reference used by J/(J+J_ref)")
+    parser.add_argument("--richness-min-period-s", type=float, default=0.5)
+    parser.add_argument("--richness-max-period-s", type=float, default=4.0)
     parser.add_argument("--translation-only-body-frame", action="store_true",
                         help="Do not rotate pelvis-centered points by pelvis orientation")
     parser.add_argument("--volume-frame", choices=("world", "body"), default="world")
     parser.add_argument("--bone-sample-spacing-mm", type=float, default=30.0,
                         help="Maximum spacing of points added along bone segments")
     parser.add_argument("--voxel-mm", type=float, default=30.0, help="Alpha Shape voxel size")
-    parser.add_argument("--max-alpha-points", type=int, default=25000)
+    parser.add_argument("--max-alpha-points", type=int, default=120000)
     parser.add_argument("--alpha-radius-mm", type=float, default=100.0,
                         help="Maximum tetrahedron circumsphere radius (default: 100 mm)")
     return parser
@@ -721,9 +1292,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    if (args.fps <= 0 or args.window_s <= 0 or args.voxel_mm <= 0
-            or args.bone_sample_spacing_mm <= 0):
-        parser.error("fps, window-s, voxel-mm, and bone-sample-spacing-mm must be positive")
+    if (args.fps <= 0 or args.analysis_duration_s <= 0 or args.window_s <= 0
+            or args.voxel_mm <= 0 or args.max_alpha_points < 5
+            or args.bone_sample_spacing_mm <= 0 or args.trajectory_mdl_advantage < 0
+            or args.richness_knn_k < 1 or args.richness_c_reference <= 0
+            or args.richness_j_reference <= 0 or args.richness_min_period_s <= 0
+            or args.richness_max_period_s <= args.richness_min_period_s):
+        parser.error("fps, analysis-duration-s, window-s, voxel-mm, and bone-sample-spacing-mm "
+                     "must be positive; max-alpha-points must be at least 5; "
+                     "richness parameters must be valid; trajectory-mdl-advantage must be non-negative")
     try:
         details = analyze(args)
     except Exception as error:
